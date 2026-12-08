@@ -20,7 +20,6 @@ import (
 
 	commonhelper "open-cluster-management.io/ocm/pkg/common/helpers"
 	"open-cluster-management.io/ocm/pkg/work/helper"
-	"open-cluster-management.io/ocm/pkg/work/spoke/apply"
 	"open-cluster-management.io/ocm/pkg/work/spoke/objectreader"
 )
 
@@ -98,7 +97,7 @@ func (m *appliedManifestWorkReconciler) reconcile(
 
 	resourcesPendingFinalization, errs := helper.DeleteAppliedResourcesWithHostingOwner(
 		ctx, noLongerMaintainedResources, reason, m.spokeDynamicClient, *owner,
-		apply.ExpectedHostingOwner(manifestWork.Labels))
+		helper.ExpectedHostingOwner(manifestWork.Labels))
 	if len(errs) != 0 {
 		return manifestWork, appliedManifestWork, results, utilerrors.NewAggregate(errs)
 	}

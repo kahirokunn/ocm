@@ -8,6 +8,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -16,6 +17,7 @@ import (
 
 	workapiv1 "open-cluster-management.io/api/work/v1"
 
+	"open-cluster-management.io/ocm/pkg/work/helper"
 	"open-cluster-management.io/ocm/test/integration/util"
 )
 
@@ -57,6 +59,64 @@ var _ = Describe("ManifestWork Update Strategy", func() {
 		}
 		err := spokeKubeClient.CoreV1().Namespaces().Delete(ctx, clusterName, metav1.DeleteOptions{})
 		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("removes a field declared at hosting claim creation while preserving other managers' fields", func(ctx SpecContext) {
+		cm := util.NewConfigmap(clusterName, "claim", map[string]string{"keep": "yes", "remove": "yes"}, nil)
+		cm.Annotations = map[string]string{helper.HostingAddonAnnotation: clusterName + "/addon"}
+		work.Labels = map[string]string{helper.HostingOwnerLabel: clusterName + "_addon"}
+		work.Spec.Workload.Manifests = []workapiv1.Manifest{util.ToManifest(cm)}
+		work.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{{
+			ResourceIdentifier: workapiv1.ResourceIdentifier{Resource: "configmaps", Namespace: clusterName, Name: cm.Name},
+			UpdateStrategy: &workapiv1.UpdateStrategy{Type: workapiv1.UpdateStrategyTypeServerSideApply,
+				ServerSideApply: &workapiv1.ServerSideApplyConfig{Force: true}},
+		}}
+		works := hubWorkClient.WorkV1().ManifestWorks(clusterName)
+		_, err := works.Create(ctx, work, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		util.AssertWorkCondition(clusterName, workName, hubWorkClient, workapiv1.WorkApplied, metav1.ConditionTrue,
+			[]metav1.ConditionStatus{metav1.ConditionTrue}, eventuallyTimeout, eventuallyInterval)
+		maps := spokeKubeClient.CoreV1().ConfigMaps(clusterName)
+		_, err = maps.Patch(ctx, cm.Name, types.MergePatchType, []byte(`{"data":{"external":"yes"}}`), metav1.PatchOptions{FieldManager: "external"})
+		Expect(err).NotTo(HaveOccurred())
+		delete(cm.Data, "remove")
+		Eventually(func() error {
+			current, err := works.Get(ctx, workName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			current.Spec.Workload.Manifests = []workapiv1.Manifest{util.ToManifest(cm)}
+			_, err = works.Update(ctx, current, metav1.UpdateOptions{})
+			return err
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+		Eventually(func(g Gomega) {
+			result, err := maps.Get(ctx, cm.Name, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.Data).To(Equal(map[string]string{"keep": "yes", "external": "yes"}))
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+
+		By("using the same SSA manager in a second Work without transferring the first Work's owner reference")
+		second := work.DeepCopy()
+		second.Name += "-second"
+		second.Spec.Workload.Manifests = []workapiv1.Manifest{util.ToManifest(cm)}
+		_, err = works.Create(ctx, second, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		util.AssertWorkCondition(clusterName, second.Name, hubWorkClient, workapiv1.WorkApplied, metav1.ConditionTrue,
+			[]metav1.ConditionStatus{metav1.ConditionTrue}, eventuallyTimeout, eventuallyInterval)
+		shared, err := maps.Get(ctx, cm.Name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(shared.OwnerReferences).To(HaveLen(2))
+		Expect(works.Delete(ctx, second.Name, metav1.DeleteOptions{})).To(Succeed())
+		Eventually(func() bool {
+			_, err := works.Get(ctx, second.Name, metav1.GetOptions{})
+			return apierrors.IsNotFound(err)
+		}, eventuallyTimeout, eventuallyInterval).Should(BeTrue())
+		survivor, err := maps.Get(ctx, cm.Name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(survivor.UID).To(Equal(shared.UID))
+		Expect(survivor.OwnerReferences).To(HaveLen(1))
+		Expect(survivor.OwnerReferences[0].Name).To(Equal(util.AppliedManifestWorkName(hubHash, work)))
+
 	})
 
 	Context("Create only strategy", func() {
