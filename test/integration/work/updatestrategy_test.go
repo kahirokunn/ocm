@@ -192,7 +192,12 @@ var _ = Describe("ManifestWork Update Strategy", func() {
 			current.Spec.Workload.Manifests = []workapiv1.Manifest{util.ToManifest(owned), util.ToManifest(foreign)}
 			current.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{
 				{ResourceIdentifier: id, UpdateStrategy: strategy},
-				{ResourceIdentifier: foreignID, UpdateStrategy: strategy},
+				{ResourceIdentifier: foreignID, UpdateStrategy: strategy,
+					FeedbackRules: []workapiv1.FeedbackRule{{Type: workapiv1.JSONPathsType,
+						JsonPaths: []workapiv1.JsonPath{{Name: "role", Path: ".roleRef.name"}}}},
+					ConditionRules: []workapiv1.ConditionRule{{Type: workapiv1.CelConditionExpressionsType,
+						Condition: workapiv1.ManifestComplete, CelExpressions: []string{"true"}}},
+				},
 			}
 			_, err = works.Update(ctx, current, metav1.UpdateOptions{})
 			return err
@@ -210,6 +215,11 @@ var _ = Describe("ManifestWork Update Strategy", func() {
 				g.Expect(condition.ObservedGeneration).To(Equal(current.Generation))
 				if manifest.ResourceMeta.Name == foreign.Name {
 					g.Expect(condition.Reason).To(Equal(helper.HostingResourceConflict))
+					available := meta.FindStatusCondition(manifest.Conditions, workapiv1.ManifestAvailable)
+					g.Expect(available).NotTo(BeNil())
+					g.Expect(available.Status).To(Equal(metav1.ConditionUnknown))
+					g.Expect(meta.IsStatusConditionTrue(manifest.Conditions, workapiv1.ManifestComplete)).To(BeFalse())
+					g.Expect(manifest.StatusFeedbacks.Values).To(BeEmpty())
 				} else {
 					g.Expect(condition.Reason).To(Equal(workapiv1.AppliedManifestFailed))
 					g.Expect(condition.Message).To(ContainSubstring("roleRef"))
